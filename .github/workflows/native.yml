@@ -1,7 +1,7 @@
 name: Native Windows checks
 on:
   push:
-    branches: ['codex/native-player', 'main']
+    branches: ['codex/**', 'main']
     paths: ['native/**', 'scripts/*native*', '.github/workflows/native.yml']
   pull_request:
     paths: ['native/**', 'scripts/*native*', '.github/workflows/native.yml']
@@ -25,6 +25,7 @@ jobs:
           path: |
             artifacts/native/QuietMusicNative.exe
             native/README.txt
+            native/VALIDATION.txt
             native/third_party/LICENSE.json.MIT
             LICENSE
           if-no-files-found: error

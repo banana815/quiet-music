@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(QuietMusicNative VERSION 0.2.0 LANGUAGES CXX)
+project(QuietMusicNative VERSION 0.2.1 LANGUAGES CXX)
 
 if(NOT WIN32 OR NOT MSVC)
   message(FATAL_ERROR "This target requires Windows and the MSVC C++ toolchain.")

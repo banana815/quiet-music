@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
@@ -23,7 +24,12 @@ namespace {
 using nlohmann::json;
 constexpr UINT ResultMessage = WM_APP + 1;
 constexpr UINT StoppedMessage = WM_APP + 2;
+constexpr UINT TrayMessage = WM_APP + 3;
+constexpr UINT RestoreMessage = WM_APP + 4;
 constexpr UINT_PTR PlaybackTimer = 1;
+constexpr UINT TrayIconId = 1;
+constexpr UINT SystemExit = 0x1010;
+enum TrayCommand { TrayRestore = 300, TrayToggle, TrayPrevious, TrayNext, TrayExit };
 enum ControlId { SearchText = 100, SearchButton, SongList, PreviousButton,
     PlayButton, NextButton, VolumeSlider, SeekSlider, AccountButton, SetupButton };
 enum class Action { Initialize, Search, Play, Toggle, Seek, Volume, Poll, Setup, Account };
@@ -94,6 +100,7 @@ public:
         return window != nullptr;
     }
     ~PlayerWindow() {
+        RemoveTray();
         {
             std::lock_guard lock(mutex);
             stopping = true;
@@ -118,6 +125,11 @@ private:
     bool stopping = false;
     bool closing = false, busy = false, pollPending = false, draggingSeek = false, draggingVolume = false;
     bool authConsent = false, setupConsent = false, playbackTimerRunning = false;
+    bool background = false, trayPresent = false, trayNoticeShown = false;
+    UINT timerInterval = 0;
+    UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    std::wstring searchText, statusText, trayTip;
+    int selectedIndex = -1;
     std::vector<Song> results, queue, pendingQueue;
     int currentIndex = -1;
     std::string playbackStatus = "idle";
@@ -125,7 +137,10 @@ private:
     int volumePercent = 50;
 
     int Scale(int value) const { return MulDiv(value, dpi, 96); }
-    void SetStatus(const std::wstring& value) { SetWindowTextW(status, value.c_str()); }
+    void SetStatus(const std::wstring& value) {
+        statusText = value;
+        if (status) SetWindowTextW(status, value.c_str());
+    }
     HWND Control(const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
         HWND control = CreateWindowExW(lstrcmpW(cls, WC_EDITW) == 0 ? WS_EX_CLIENTEDGE : 0, cls, text,
             WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window,
@@ -147,6 +162,15 @@ private:
     }
     void Initialize() {
         dpi = GetDpiForWindow(window);
+        if (HMENU systemMenu = GetSystemMenu(window, FALSE)) {
+            AppendMenuW(systemMenu, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(systemMenu, MF_STRING, SystemExit, L"退出（停止播放）(&Q)");
+        }
+        CreateControls();
+        worker = std::thread([this] { Work(); });
+        Submit({ Action::Initialize }, L"正在检查播放核心…");
+    }
+    void CreateControls() {
         Fonts();
         heading = Control(WC_STATICW, L"QuietMusic", SS_LEFT, -1);
         SendMessageW(heading, WM_SETFONT, reinterpret_cast<WPARAM>(headingFont), TRUE);
@@ -181,8 +205,130 @@ private:
         SendMessageW(volume, TBM_SETPOS, TRUE, volumePercent);
         status = Control(WC_STATICW, L"正在检查播放核心…", SS_LEFT | SS_ENDELLIPSIS, -1);
         Layout();
-        worker = std::thread([this] { Work(); });
-        Submit({ Action::Initialize }, L"正在检查播放核心…");
+    }
+    void ReleaseControls() {
+        searchText = Text(search);
+        selectedIndex = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        draggingSeek = draggingVolume = false;
+        while (HWND child = GetWindow(window, GW_CHILD)) DestroyWindow(child);
+        heading = search = searchButton = list = previous = play = next = volume = nullptr;
+        seek = timeLabel = nowPlaying = status = account = setup = volumeLabel = nullptr;
+        if (font) { DeleteObject(font); font = nullptr; }
+        if (headingFont) { DeleteObject(headingFont); headingFont = nullptr; }
+    }
+    NOTIFYICONDATAW TrayData() const {
+        NOTIFYICONDATAW data{ sizeof(data) };
+        data.hWnd = window;
+        data.uID = TrayIconId;
+        return data;
+    }
+    bool AddTray() {
+        if (trayPresent) return true;
+        auto data = TrayData();
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        data.uCallbackMessage = TrayMessage;
+        data.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        wcscpy_s(data.szTip, L"QuietMusic · 后台播放");
+        if (!Shell_NotifyIconW(NIM_ADD, &data)) return false;
+        data.uVersion = NOTIFYICON_VERSION_4;
+        if (!Shell_NotifyIconW(NIM_SETVERSION, &data)) {
+            Shell_NotifyIconW(NIM_DELETE, &data);
+            return false;
+        }
+        trayPresent = true;
+        trayTip.clear();
+        UpdateTray();
+        return true;
+    }
+    void RemoveTray() {
+        if (!trayPresent) return;
+        auto data = TrayData();
+        Shell_NotifyIconW(NIM_DELETE, &data);
+        trayPresent = false;
+        trayTip.clear();
+    }
+    void UpdateTray() {
+        if (!trayPresent) return;
+        std::wstring tip = L"QuietMusic · ";
+        tip += playbackStatus == "playing" ? L"正在播放" : playbackStatus == "paused" ? L"已暂停" :
+            playbackStatus == "buffering" ? L"正在缓冲" : playbackStatus == "error" ? L"播放失败" : L"后台运行";
+        if (currentIndex >= 0 && currentIndex < static_cast<int>(queue.size())) tip += L" · " + queue[currentIndex].title;
+        tip.resize(std::min<size_t>(tip.size(), 127));
+        if (tip == trayTip) return;
+        auto data = TrayData();
+        data.uFlags = NIF_TIP | NIF_SHOWTIP;
+        wcscpy_s(data.szTip, tip.c_str());
+        if (Shell_NotifyIconW(NIM_MODIFY, &data)) trayTip = std::move(tip);
+    }
+    void Background() {
+        if (closing || background) return;
+        if (!AddTray()) {
+            ShowWindow(window, SW_RESTORE);
+            SetStatus(L"系统托盘暂不可用，已保留窗口。按 Alt+F4 可重试；系统菜单可退出程序。");
+            return;
+        }
+        background = true;
+        ShowWindow(window, SW_HIDE);
+        ReleaseControls();
+        UpdateTimer();
+        if (!trayNoticeShown) {
+            auto data = TrayData();
+            data.uFlags = NIF_INFO;
+            data.dwInfoFlags = NIIF_INFO;
+            wcscpy_s(data.szInfoTitle, L"QuietMusic 已转入后台");
+            wcscpy_s(data.szInfo, L"音乐会继续播放。点击托盘图标恢复窗口，右键可暂停、切歌或退出。");
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+            trayNoticeShown = true;
+        }
+    }
+    void Restore() {
+        if (closing) return;
+        if (background) {
+            background = false;
+            CreateControls();
+            SetWindowTextW(search, searchText.c_str());
+            RenderSongs();
+            if (selectedIndex >= 0 && selectedIndex < static_cast<int>(results.size())) {
+                ListView_SetItemState(list, selectedIndex, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                ListView_EnsureVisible(list, selectedIndex, FALSE);
+            }
+            RenderState();
+            SetStatus(statusText);
+            EnableControls();
+        }
+        ShowWindow(window, SW_RESTORE);
+        RemoveTray();
+        SetForegroundWindow(window);
+        UpdateTimer();
+        if (!busy && !pollPending && (playbackStatus == "playing" || playbackStatus == "buffering")) Submit({ Action::Poll });
+    }
+    void TrayMenu() {
+        if (closing) return;
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, TrayRestore, L"显示窗口");
+        const UINT enabled = busy ? MF_GRAYED : MF_ENABLED;
+        AppendMenuW(menu, MF_STRING | enabled | (currentIndex < 0 ? MF_GRAYED : MF_ENABLED), TrayToggle,
+            playbackStatus == "playing" || playbackStatus == "buffering" ? L"暂停" : L"播放");
+        AppendMenuW(menu, MF_STRING | enabled | (currentIndex <= 0 ? MF_GRAYED : MF_ENABLED), TrayPrevious, L"上一首");
+        AppendMenuW(menu, MF_STRING | enabled | (currentIndex < 0 || currentIndex + 1 >= static_cast<int>(queue.size()) ? MF_GRAYED : MF_ENABLED), TrayNext, L"下一首");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, TrayExit, L"退出（停止播放）");
+        POINT point{};
+        GetCursorPos(&point);
+        SetForegroundWindow(window);
+        const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x, point.y, 0, window, nullptr);
+        DestroyMenu(menu);
+        PostMessageW(window, WM_NULL, 0, 0);
+        switch (command) {
+        case TrayRestore: Restore(); break;
+        case TrayToggle: TogglePlayback(); break;
+        case TrayPrevious: PlayAt(currentIndex - 1); break;
+        case TrayNext: PlayAt(currentIndex + 1); break;
+        case TrayExit: Close(); break;
+        default: { auto data = TrayData(); Shell_NotifyIconW(NIM_SETFOCUS, &data); break; }
+        }
     }
     void Layout() {
         if (!status) return;
@@ -215,6 +361,7 @@ private:
         move(status, margin, height - Scale(27), width - 2 * margin, Scale(23));
     }
     void EnableControls() {
+        if (!status) return;
         const bool enabled = !busy && !closing;
         EnableWindow(search, enabled);
         EnableWindow(searchButton, enabled && !Text(search).empty());
@@ -230,12 +377,15 @@ private:
     }
     void UpdateTimer() {
         const bool needed = !closing && (playbackStatus == "playing" || playbackStatus == "buffering");
-        if (needed && !playbackTimerRunning) {
-            playbackTimerRunning = SetTimer(window, PlaybackTimer, 1000, nullptr) != 0;
+        const UINT interval = background && playbackStatus == "playing" && duration - position > 5000 ? 5000 : 1000;
+        if (needed && (!playbackTimerRunning || timerInterval != interval)) {
+            playbackTimerRunning = SetTimer(window, PlaybackTimer, interval, nullptr) != 0;
+            timerInterval = playbackTimerRunning ? interval : 0;
         }
         else if (!needed && playbackTimerRunning) {
             KillTimer(window, PlaybackTimer);
             playbackTimerRunning = false;
+            timerInterval = 0;
         }
     }
     void Submit(Job job, const std::wstring& message = {}) {
@@ -309,6 +459,12 @@ private:
                 Wide(item.value("artist", "")), item.value("durationMs", 0LL) });
         }
         results = std::move(songs);
+        selectedIndex = -1;
+        RenderSongs();
+        SetStatus(results.empty() ? L"没有找到歌曲，请换个关键词。" : L"找到 " + std::to_wstring(results.size()) + L" 首歌曲，双击播放。");
+    }
+    void RenderSongs() {
+        if (!list) return;
         SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         ListView_DeleteAllItems(list);
         for (int index = 0; index < static_cast<int>(results.size()); ++index) {
@@ -323,7 +479,6 @@ private:
         }
         SendMessageW(list, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(list, nullptr, TRUE);
-        SetStatus(results.empty() ? L"没有找到歌曲，请换个关键词。" : L"找到 " + std::to_wstring(results.size()) + L" 首歌曲，双击播放。");
     }
     void PlayAt(int index, bool newQueue = false) {
         if (busy || closing) return;
@@ -353,10 +508,24 @@ private:
     void DisplayState(const json& state) {
         if (!state.is_object()) return;
         playbackStatus = state.value("status", "idle");
-        UpdateTimer();
         position = std::max(0LL, state.value("position", 0LL));
         duration = std::max(0LL, state.value("duration", 0LL));
         volumePercent = std::clamp(state.value("volume", 50), 0, 100);
+        UpdateTimer();
+        UpdateTray();
+        RenderState();
+        if (playbackStatus == "error") SetStatus(L"播放失败，请检查账户订阅、网络和曲目地区。可重新选择歌曲。 ");
+        else if (playbackStatus == "buffering") SetStatus(L"正在缓冲…");
+        else if (playbackStatus == "playing") SetStatus(L"正在播放");
+        else if (playbackStatus == "paused") SetStatus(L"已暂停");
+        else if (playbackStatus == "ended") SetStatus(L"播放结束");
+    }
+    void RenderState() {
+        if (!status) return;
+        if (currentIndex >= 0 && currentIndex < static_cast<int>(queue.size())) {
+            const auto caption = queue[currentIndex].title + L" — " + queue[currentIndex].artist;
+            SetWindowTextW(nowPlaying, caption.c_str());
+        }
         if (!draggingSeek) {
             const int progress = duration > 0 ? static_cast<int>(std::clamp(position * 1000 / duration, 0LL, 1000LL)) : 0;
             SendMessageW(seek, TBM_SETPOS, TRUE, progress);
@@ -364,11 +533,6 @@ private:
             SetWindowTextW(timeLabel, times.c_str());
         }
         if (!draggingVolume) SendMessageW(volume, TBM_SETPOS, TRUE, volumePercent);
-        if (playbackStatus == "error") SetStatus(L"播放失败，请检查账户订阅、网络和曲目地区。可重新选择歌曲。 ");
-        else if (playbackStatus == "buffering") SetStatus(L"正在缓冲…");
-        else if (playbackStatus == "playing") SetStatus(L"正在播放");
-        else if (playbackStatus == "paused") SetStatus(L"已暂停");
-        else if (playbackStatus == "ended") SetStatus(L"播放结束");
     }
     void HandleResult(Result& result) {
         if (result.action == Action::Poll) pollPending = false;
@@ -378,6 +542,7 @@ private:
             // Failed periodic checks must stop, not retry forever in the background.
             if (result.action == Action::Poll) playbackStatus = "error";
             UpdateTimer();
+            UpdateTray();
             SetStatus(result.error);
         }
         else {
@@ -385,10 +550,6 @@ private:
                 if (result.action == Action::Play) {
                     if (result.replaceQueue) queue = std::move(pendingQueue);
                     currentIndex = result.songIndex;
-                    if (currentIndex >= 0 && currentIndex < static_cast<int>(queue.size())) {
-                        const auto caption = queue[currentIndex].title + L" — " + queue[currentIndex].artist;
-                        SetWindowTextW(nowPlaying, caption.c_str());
-                    }
                 }
                 DisplayState(result.state);
                 if (result.action == Action::Search) DisplaySongs(result.data);
@@ -404,7 +565,9 @@ private:
                 }
                 else if (result.action == Action::Setup) SetStatus(L"播放核心已准备完成。请连接有订阅的 Apple 账户。");
                 else if (result.action == Action::Account) SetStatus(L"账户操作已完成，可搜索歌曲。完整播放需要有效订阅。");
-                if (result.action == Action::Poll && playbackStatus == "ended" && !busy && currentIndex + 1 < static_cast<int>(queue.size()))
+                // A song can end while a search/volume command is in flight. Its
+                // completion must also advance the queue after the final poll stopped.
+                if (playbackStatus == "ended" && !busy && currentIndex >= 0 && currentIndex + 1 < static_cast<int>(queue.size()))
                     PlayAt(currentIndex + 1);
             }
             catch (...) { playbackStatus = "error"; UpdateTimer(); SetStatus(L"播放核心返回了无法识别的数据，请更新应用。 "); }
@@ -469,6 +632,7 @@ private:
     void Close() {
         if (closing) return;
         closing = true;
+        RemoveTray();
         UpdateTimer();
         SetStatus(L"正在关闭播放核心…");
         EnableControls();
@@ -499,15 +663,23 @@ private:
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         if (!self) return DefWindowProcW(hwnd, message, wparam, lparam);
+        if (self->taskbarCreated && message == self->taskbarCreated && self->background && !self->closing) {
+            self->trayPresent = false;
+            if (!self->AddTray()) self->Restore();
+            return 0;
+        }
         switch (message) {
         case WM_CREATE: self->Initialize(); return 0;
-        case WM_SIZE: self->Layout(); return 0;
+        case WM_SIZE:
+            if (wparam == SIZE_MINIMIZED) self->Background();
+            else if (!self->background) self->Layout();
+            return 0;
         case WM_GETMINMAXINFO:
             reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize = { self->Scale(620), self->Scale(430) };
             return 0;
         case WM_DPICHANGED: {
             self->dpi = HIWORD(wparam);
-            self->Fonts();
+            if (!self->background) self->Fonts();
             const auto* rect = reinterpret_cast<RECT*>(lparam);
             SetWindowPos(hwnd, nullptr, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, SWP_NOZORDER | SWP_NOACTIVATE);
             self->Layout();
@@ -532,6 +704,9 @@ private:
             }
             return 0;
         }
+        case WM_SYSCOMMAND:
+            if ((wparam & 0xFFF0) == SystemExit) { self->Close(); return 0; }
+            break;
         case WM_HSCROLL: self->Slider(reinterpret_cast<HWND>(lparam), LOWORD(wparam)); return 0;
         case WM_TIMER:
             if (wparam == PlaybackTimer && !self->busy && !self->pollPending && !self->closing &&
@@ -542,9 +717,17 @@ private:
             self->HandleResult(*result);
             return 0;
         }
-        case WM_CLOSE: self->Close(); return 0;
+        case RestoreMessage: self->Restore(); return 0;
+        case TrayMessage:
+            if (HIWORD(lparam) != TrayIconId) return 0;
+            if (LOWORD(lparam) == NIN_SELECT || LOWORD(lparam) == NIN_KEYSELECT) self->Restore();
+            else if (LOWORD(lparam) == WM_CONTEXTMENU) self->TrayMenu();
+            return 0;
+        case WM_CLOSE: self->Background(); return 0;
+        case WM_QUERYENDSESSION: return TRUE;
+        case WM_ENDSESSION: if (wparam) self->Close(); return 0;
         case StoppedMessage: DestroyWindow(hwnd); return 0;
-        case WM_DESTROY: PostQuitMessage(0); return 0;
+        case WM_DESTROY: self->RemoveTray(); PostQuitMessage(0); return 0;
         }
         return DefWindowProcW(hwnd, message, wparam, lparam);
     }
@@ -564,8 +747,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
             if (!existing) Sleep(50);
         }
         if (existing) {
-            if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
-            SetForegroundWindow(existing);
+            DWORD owner = 0;
+            GetWindowThreadProcessId(existing, &owner);
+            AllowSetForegroundWindow(owner);
+            PostMessageW(existing, RestoreMessage, 0, 0);
         }
         return 0;
     }
