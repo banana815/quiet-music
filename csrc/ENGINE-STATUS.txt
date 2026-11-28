@@ -29,6 +29,15 @@ track object; PlayFile accepts a file path. OpenURL describes Store or audio
 stream URLs. No verified contract maps an Apple Music catalog ID to full
 subscription playback. Opening a content link is not evidence of playback.
 
+At 2026-11-28 20:11:43 Asia/Shanghai, a read-only OS module enumeration of the
+running iTunes process (PID 32348) found WebKit.dll 7613.2007.1014.12,
+JavaScriptCore.dll 7613.2007.1014.10 and WebKitQuartzCoreAdditions.dll
+7613.2007.1014.12, all loaded from C:\Program Files\iTunes\. This is loaded
+module evidence, not just an installation-directory inventory. Under the
+requirement that neither the frontend nor the backend use a browser engine,
+this observed iTunes backend is not suitable. It does not prove that audio
+decoding itself needs WebKit, nor that these modules are currently using CPU.
+
 Windows GlobalSystemMediaTransportControlsSession controls an existing
 session, but its documented methods do not select a new catalog item by ID:
 https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession
@@ -62,3 +71,13 @@ test full subscription audio, catalog search, personal playlists, albums,
 queue changes and tray playback. Do not substitute previews, library-only
 search, mirrored runtimes or a browser engine to claim this gate has passed.
 Rewriting in C alone is not a security guarantee.
+
+Current blocker
+---------------
+There is no obtained and validated official-source native playback component
+for this Windows C implementation. The documented public interfaces checked
+so far do not establish the required end-to-end capability. No official SDK
+archive has been supplied for compatibility evaluation. Further engine work
+needs such a verifiable component or another demonstrated native integration;
+this is not a claim that no future implementation is possible. The C model
+tests and clean build cannot satisfy the missing playback requirement.
