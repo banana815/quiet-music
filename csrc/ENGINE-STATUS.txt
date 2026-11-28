@@ -1,0 +1,64 @@
+QuietMusic C migration: playback dependency status
+Checked: 2026-11-28
+
+Target
+------
+Windows desktop only. Application code in C, no browser engine, no runtime
+binaries downloaded from third-party mirrors. Preserve full Apple Music
+catalog search, the user's playlists, albums, local queue and tray playback.
+
+Implemented here
+----------------
+The C11 model owns browse pages, songs and playback queue data. It preserves
+the existing queue when allocation or a proposed playback operation fails.
+It does not contact Apple, read an account, launch a player or download files.
+This directory is not a working player and cannot replace QuietMusic 0.3.
+The older native/ player and its dependency setup do not satisfy this new
+source requirement; their presence in the repository is not C integration.
+
+Verified interface limits
+-------------------------
+Apple publicly documents MusicKit playback for Apple platforms, Android and
+the web. We have not located a public Windows-native playback SDK:
+https://developer.apple.com/musickit/
+
+iTunes 12.13.8.3 has an Apple-signed executable on the test machine. Its
+embedded public COM type library was inspected without activating it.
+Playlist.Search searches a playlist's tracks; Track.Play plays an existing
+track object; PlayFile accepts a file path. OpenURL describes Store or audio
+stream URLs. No verified contract maps an Apple Music catalog ID to full
+subscription playback. Opening a content link is not evidence of playback.
+
+Windows GlobalSystemMediaTransportControlsSession controls an existing
+session, but its documented methods do not select a new catalog item by ID:
+https://learn.microsoft.com/en-us/uwp/api/windows.media.control.globalsystemmediatransportcontrolssession
+
+Apple Music API supplies metadata and library operations. It is not an audio
+playback SDK. Personal library operations require user authorization:
+https://developer.apple.com/documentation/applemusicapi/user-authentication-for-musickit
+
+Unverified research candidate
+-----------------------------
+Apple links an Android MusicKit SDK from its official MusicKit page:
+https://developer.apple.com/download/all/?q=Android%20MusicKit
+The download requires the user's Apple Developer sign-in. No official SDK
+archive was obtained in this investigation. Its current native library list,
+x86_64 support and compatibility with a Windows loader remain unknown.
+It is an Android SDK, not a Windows SDK. Investigating those libraries does
+not change the Windows target or require installing Android on this machine.
+
+The previous experimental core depends on 22 mirrored Android libraries,
+including Apple private libraries and Android platform libraries. Its shim
+also depends on exact C++ symbols and some version-specific object layouts.
+A newer official archive with similarly named files is not a verified drop-in
+replacement. Source-building a shim does not establish the provenance or
+compatibility of its proprietary dependencies.
+
+Completion gate
+---------------
+Before a C player can be released, obtain verifiable component sources,
+establish a working native Windows authorization/playback integration, then
+test full subscription audio, catalog search, personal playlists, albums,
+queue changes and tray playback. Do not substitute previews, library-only
+search, mirrored runtimes or a browser engine to claim this gate has passed.
+Rewriting in C alone is not a security guarantee.
