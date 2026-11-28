@@ -15,6 +15,10 @@ public:
     nlohmann::json CheckAvailability() const;
     nlohmann::json Call(const std::string& method, const nlohmann::json& params = nlohmann::json::object());
     nlohmann::json Search(const std::wstring& term);
+    nlohmann::json SearchCatalog(const std::wstring& term, const std::string& type, const std::string& next = "");
+    nlohmann::json LibraryPlaylists(const std::string& next = "");
+    // All pages, at most 5000 rows. Unavailable rows carry playable=false.
+    nlohmann::json CollectionTracks(const std::string& kind, const std::string& id);
     void Shutdown() noexcept;
 private:
     std::atomic<bool> stopped_{false};
@@ -25,4 +29,5 @@ private:
     std::string storefront_;
     long long sequence_ = 0;
     std::string GetApi(const std::wstring& path, const nlohmann::json& tokens);
+    void LoadStorefront(const nlohmann::json& tokens);
 };

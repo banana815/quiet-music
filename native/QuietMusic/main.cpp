@@ -8,6 +8,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -31,8 +32,9 @@ constexpr UINT TrayIconId = 1;
 constexpr UINT SystemExit = 0x1010;
 enum TrayCommand { TrayRestore = 300, TrayToggle, TrayPrevious, TrayNext, TrayExit };
 enum ControlId { SearchText = 100, SearchButton, SongList, PreviousButton,
-    PlayButton, NextButton, VolumeSlider, SeekSlider, AccountButton, SetupButton };
-enum class Action { Initialize, Search, Play, Toggle, Seek, Volume, Poll, Setup, Account };
+    PlayButton, NextButton, VolumeSlider, SeekSlider, AccountButton, SetupButton,
+    ViewSelector, BackButton, PlayAllButton, MoreButton, AddQueueButton, RemoveQueueButton, ClearQueueButton };
+enum class Action { Initialize, Search, Library, Collection, Play, Toggle, Seek, Volume, Poll, Setup, Account };
 
 std::wstring Wide(const std::string& value) {
     if (value.empty()) return {};
@@ -60,6 +62,16 @@ struct Song {
     std::string id;
     std::wstring title, artist;
     long long duration = 0;
+    std::string kind = "song";
+    bool playable = true;
+    std::wstring unavailableReason;
+};
+struct BrowsePage {
+    std::vector<Song> items;
+    std::wstring input, term, title;
+    std::string next;
+    int selected = -1;
+    bool loaded = false;
 };
 struct Job {
     Action action;
@@ -68,6 +80,9 @@ struct Job {
     std::string method;
     int songIndex = -1;
     bool replaceQueue = false;
+    int view = 0, skipped = 0;
+    bool append = false;
+    std::wstring title;
 };
 struct Result {
     Action action;
@@ -76,6 +91,9 @@ struct Result {
     std::wstring error;
     int songIndex = -1;
     bool replaceQueue = false;
+    int view = 0, skipped = 0;
+    bool append = false;
+    std::wstring term, title;
 };
 
 class PlayerWindow {
@@ -96,7 +114,7 @@ public:
         if (!RegisterClassExW(&cls)) return false;
         window = CreateWindowExW(0, cls.lpszClassName, L"QuietMusic · 原生实验版",
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
-            Scale(720), Scale(500), nullptr, nullptr, instance, this);
+            Scale(800), Scale(580), nullptr, nullptr, instance, this);
         return window != nullptr;
     }
     ~PlayerWindow() {
@@ -117,6 +135,8 @@ private:
     HWND previous = nullptr, play = nullptr, next = nullptr, volume = nullptr;
     HWND seek = nullptr, timeLabel = nullptr, nowPlaying = nullptr, status = nullptr;
     HWND account = nullptr, setup = nullptr, volumeLabel = nullptr;
+    HWND viewSelector = nullptr, viewTitle = nullptr, backButton = nullptr, playAll = nullptr;
+    HWND more = nullptr, addQueue = nullptr, removeQueue = nullptr, clearQueue = nullptr;
     HFONT font = nullptr, headingFont = nullptr;
     UINT dpi = 96;
     std::mutex mutex;
@@ -128,13 +148,25 @@ private:
     bool background = false, trayPresent = false, trayNoticeShown = false;
     UINT timerInterval = 0;
     UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
-    std::wstring searchText, statusText, trayTip;
-    int selectedIndex = -1;
-    std::vector<Song> results, queue, pendingQueue;
+    std::wstring statusText, trayTip;
+    std::array<BrowsePage, 4> pages, collections;
+    std::array<bool, 4> collectionOpen{};
+    int view = 0, queueSelection = -1;
+    std::vector<Song> queue, pendingQueue;
     int currentIndex = -1;
     std::string playbackStatus = "idle";
     long long position = 0, duration = 0;
     int volumePercent = 50;
+
+    BrowsePage& Page() { return collectionOpen[view] ? collections[view] : pages[view]; }
+    const std::vector<Song>& Items() { return view == 4 ? queue : Page().items; }
+    int& Selection() { return view == 4 ? queueSelection : Page().selected; }
+    bool IsCollection() const { return view < 4 && collectionOpen[view]; }
+    bool CanPlay(const Song& song) const { return song.kind == "song" && song.playable && !song.id.empty(); }
+    void SaveView() {
+        if (list) Selection() = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (view < 3 && search) pages[view].input = Text(search);
+    }
 
     int Scale(int value) const { return MulDiv(value, dpi, 96); }
     void SetStatus(const std::wstring& value) {
@@ -176,14 +208,25 @@ private:
         SendMessageW(heading, WM_SETFONT, reinterpret_cast<WPARAM>(headingFont), TRUE);
         setup = Control(WC_BUTTONW, L"准备播放核心", WS_TABSTOP | BS_PUSHBUTTON, SetupButton);
         account = Control(WC_BUTTONW, L"连接账户", WS_TABSTOP | BS_PUSHBUTTON, AccountButton);
+        viewSelector = Control(WC_COMBOBOXW, L"浏览类型", WS_TABSTOP | CBS_DROPDOWNLIST, ViewSelector);
+        for (const auto* name : { L"歌曲", L"专辑", L"歌单", L"我的歌单", L"播放队列" })
+            SendMessageW(viewSelector, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
         search = Control(WC_EDITW, L"", WS_TABSTOP | ES_AUTOHSCROLL, SearchText);
         SendMessageW(search, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"输入歌曲或歌手，按 Enter 搜索"));
         SendMessageW(search, EM_SETLIMITTEXT, 200, 0);
         SetWindowSubclass(search, SearchProcedure, 1, reinterpret_cast<DWORD_PTR>(this));
         searchButton = Control(WC_BUTTONW, L"搜索", WS_TABSTOP | BS_PUSHBUTTON, SearchButton);
+        viewTitle = Control(WC_STATICW, L"", SS_LEFT | SS_ENDELLIPSIS, -1);
+        backButton = Control(WC_BUTTONW, L"返回", WS_TABSTOP, BackButton);
+        playAll = Control(WC_BUTTONW, L"全部播放", WS_TABSTOP, PlayAllButton);
+        more = Control(WC_BUTTONW, L"加载更多", WS_TABSTOP, MoreButton);
+        addQueue = Control(WC_BUTTONW, L"加入所选", WS_TABSTOP, AddQueueButton);
+        removeQueue = Control(WC_BUTTONW, L"移出所选", WS_TABSTOP, RemoveQueueButton);
+        clearQueue = Control(WC_BUTTONW, L"清空待播", WS_TABSTOP, ClearQueueButton);
         list = Control(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, SongList);
+        SetWindowSubclass(list, ListProcedure, 2, reinterpret_cast<DWORD_PTR>(this));
         ListView_SetExtendedListViewStyle(list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP);
-        const wchar_t* names[] = { L"歌曲", L"歌手", L"时长" };
+        const wchar_t* names[] = { L"名称", L"歌手 / 创建者", L"时长 / 状态" };
         for (int column = 0; column < 3; ++column) {
             LVCOLUMNW value{};
             value.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT;
@@ -192,7 +235,7 @@ private:
             value.fmt = column == 2 ? LVCFMT_RIGHT : LVCFMT_LEFT;
             ListView_InsertColumn(list, column, &value);
         }
-        nowPlaying = Control(WC_STATICW, L"搜索后双击歌曲开始播放", SS_LEFT | SS_ENDELLIPSIS, -1);
+        nowPlaying = Control(WC_STATICW, L"双击歌曲播放，双击专辑或歌单查看曲目", SS_LEFT | SS_ENDELLIPSIS, -1);
         seek = Control(TRACKBAR_CLASSW, L"播放进度", WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, SeekSlider);
         SendMessageW(seek, TBM_SETRANGE, TRUE, MAKELPARAM(0, 1000));
         timeLabel = Control(WC_STATICW, L"0:00 / 0:00", SS_RIGHT, -1);
@@ -204,15 +247,16 @@ private:
         SendMessageW(volume, TBM_SETRANGE, TRUE, MAKELPARAM(0, 100));
         SendMessageW(volume, TBM_SETPOS, TRUE, volumePercent);
         status = Control(WC_STATICW, L"正在检查播放核心…", SS_LEFT | SS_ENDELLIPSIS, -1);
+        ConfigureView();
         Layout();
     }
     void ReleaseControls() {
-        searchText = Text(search);
-        selectedIndex = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        SaveView();
         draggingSeek = draggingVolume = false;
         while (HWND child = GetWindow(window, GW_CHILD)) DestroyWindow(child);
         heading = search = searchButton = list = previous = play = next = volume = nullptr;
         seek = timeLabel = nowPlaying = status = account = setup = volumeLabel = nullptr;
+        viewSelector = viewTitle = backButton = playAll = more = addQueue = removeQueue = clearQueue = nullptr;
         if (font) { DeleteObject(font); font = nullptr; }
         if (headingFont) { DeleteObject(headingFont); headingFont = nullptr; }
     }
@@ -286,12 +330,7 @@ private:
         if (background) {
             background = false;
             CreateControls();
-            SetWindowTextW(search, searchText.c_str());
             RenderSongs();
-            if (selectedIndex >= 0 && selectedIndex < static_cast<int>(results.size())) {
-                ListView_SetItemState(list, selectedIndex, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-                ListView_EnsureVisible(list, selectedIndex, FALSE);
-            }
             RenderState();
             SetStatus(statusText);
             EnableControls();
@@ -342,10 +381,23 @@ private:
         move(heading, margin, Scale(16), Scale(210), Scale(30));
         move(setup, width - margin - Scale(248), Scale(14), Scale(140), Scale(30));
         move(account, width - margin - Scale(100), Scale(14), Scale(100), Scale(30));
-        move(search, margin, Scale(58), width - 2 * margin - gap - Scale(80), Scale(31));
+        move(viewSelector, margin, Scale(58), Scale(130), Scale(220));
+        move(search, margin + Scale(138), Scale(58), width - 2 * margin - gap - Scale(218), Scale(31));
         move(searchButton, width - margin - Scale(80), Scale(58), Scale(80), Scale(31));
+        move(viewTitle, margin, Scale(101), width - 2 * margin, Scale(24));
+        int actionX = margin;
+        auto action = [&](HWND control, bool visible, int w) {
+            ShowWindow(control, visible ? SW_SHOWNA : SW_HIDE);
+            if (visible) { move(control, actionX, Scale(130), Scale(w), Scale(30)); actionX += Scale(w + 8); }
+        };
+        action(backButton, IsCollection(), 65);
+        action(playAll, view == 0 || view == 4 || IsCollection(), 92);
+        action(addQueue, view != 4 && (view == 0 || IsCollection()), 92);
+        action(more, view < 4 && !IsCollection(), 92);
+        action(removeQueue, view == 4, 92);
+        action(clearQueue, view == 4, 92);
         const int listBottom = height - Scale(146);
-        move(list, margin, Scale(101), width - 2 * margin, listBottom - Scale(101));
+        move(list, margin, Scale(171), width - 2 * margin, listBottom - Scale(171));
         const int columnWidth = width - 2 * margin - Scale(26);
         ListView_SetColumnWidth(list, 0, columnWidth * 50 / 100);
         ListView_SetColumnWidth(list, 1, columnWidth * 35 / 100);
@@ -363,12 +415,22 @@ private:
     void EnableControls() {
         if (!status) return;
         const bool enabled = !busy && !closing;
-        EnableWindow(search, enabled);
-        EnableWindow(searchButton, enabled && !Text(search).empty());
+        EnableWindow(viewSelector, enabled);
+        EnableWindow(search, enabled && view < 3);
+        EnableWindow(searchButton, enabled && (view == 3 || (view < 3 && !Text(search).empty())));
+        const bool playable = std::any_of(Items().begin(), Items().end(), [this](const auto& song) { return CanPlay(song); });
+        const int selected = list ? ListView_GetNextItem(list, -1, LVNI_SELECTED) : Selection();
+        const bool hasSelected = selected >= 0 && selected < static_cast<int>(Items().size());
+        EnableWindow(backButton, enabled && IsCollection());
+        EnableWindow(playAll, enabled && playable);
+        EnableWindow(addQueue, enabled && view != 4 && hasSelected && CanPlay(Items()[selected]));
+        EnableWindow(more, enabled && view < 4 && !IsCollection() && !pages[view].next.empty());
+        EnableWindow(removeQueue, enabled && view == 4 && hasSelected && selected != currentIndex);
+        EnableWindow(clearQueue, enabled && !queue.empty() && currentIndex + 1 < static_cast<int>(queue.size()));
         EnableWindow(list, enabled);
         EnableWindow(account, enabled);
         EnableWindow(setup, enabled);
-        EnableWindow(play, enabled && (!results.empty() || currentIndex >= 0));
+        EnableWindow(play, enabled && (playable || currentIndex >= 0));
         EnableWindow(previous, enabled && currentIndex > 0);
         EnableWindow(next, enabled && currentIndex >= 0 && currentIndex + 1 < static_cast<int>(queue.size()));
         EnableWindow(volume, enabled);
@@ -417,6 +479,11 @@ private:
             result->action = job.action;
             result->songIndex = job.songIndex;
             result->replaceQueue = job.replaceQueue;
+            result->view = job.view;
+            result->append = job.append;
+            result->term = job.term;
+            result->title = job.title;
+            result->skipped = job.skipped;
             try {
                 if (job.action == Action::Initialize) {
                     result->data = backend.CheckAvailability();
@@ -425,7 +492,9 @@ private:
                 else {
                 backend.Start();
                 switch (job.action) {
-                case Action::Search: result->data = backend.Search(job.term); break;
+                case Action::Search: result->data = backend.SearchCatalog(job.term, job.params.at("type"), job.params.value("next", "")); break;
+                case Action::Library: result->data = backend.LibraryPlaylists(job.params.value("next", "")); break;
+                case Action::Collection: result->data = backend.CollectionTracks(job.params.at("kind"), job.params.at("id")); break;
                 case Action::Setup: result->data = backend.Call("setup"); break;
                 case Action::Account: result->data = backend.Call("auth"); break;
                 case Action::Play: result->data = backend.Call("play", job.params); break;
@@ -444,57 +513,183 @@ private:
         }
         PostMessageW(window, StoppedMessage, 0, 0);
     }
-    void SearchSongs() {
-        if (busy || closing) return;
-        const auto term = Text(search);
-        if (term.empty()) { SetFocus(search); return; }
-        Job job{ Action::Search };
-        job.term = term;
-        Submit(std::move(job), L"正在搜索…");
+    void ConfigureView() {
+        if (!viewSelector) return;
+        SendMessageW(viewSelector, CB_SETCURSEL, view, 0);
+        SetWindowTextW(search, view < 3 ? pages[view].input.c_str() : L"");
+        SetWindowTextW(searchButton, view == 3 ? L"刷新" : L"搜索");
+        const wchar_t* hints[] = { L"输入歌曲或歌手，按 Enter 搜索", L"输入专辑或歌手，按 Enter 搜索", L"输入歌单名称，按 Enter 搜索" };
+        SendMessageW(search, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(view < 3 ? hints[view] : L""));
+        UpdateViewTitle();
     }
-    void DisplaySongs(const json& data) {
+    void UpdateViewTitle() {
+        if (!viewTitle) return;
+        const wchar_t* names[] = { L"歌曲", L"专辑", L"歌单", L"我的歌单", L"播放队列" };
+        std::wstring title = names[view];
+        if (IsCollection()) title = Page().title;
+        else if (view < 3 && !pages[view].term.empty()) title += L" · " + pages[view].term;
+        title += L"（" + std::to_wstring(Items().size()) + L" 项）";
+        SetWindowTextW(viewTitle, title.c_str());
+    }
+    void ChangeView(int destination) {
+        if (busy || closing || destination < 0 || destination > 4) return;
+        SaveView();
+        view = destination;
+        ConfigureView();
+        RenderSongs();
+        Layout();
+        EnableControls();
+        if (view == 3 && !pages[3].loaded) SearchSongs();
+        else SetStatus(view == 4 ? L"双击队列中的歌曲可跳转播放。移除只影响本机队列。" :
+            IsCollection() ? L"双击歌曲从所选位置播放，或点击全部播放。" : L"双击歌曲播放；双击专辑或歌单查看全部曲目。");
+    }
+    void Back() {
+        if (busy || closing || !IsCollection()) return;
+        SaveView();
+        collectionOpen[view] = false;
+        ConfigureView(); RenderSongs(); Layout(); EnableControls();
+    }
+    void SearchSongs(bool append = false) {
+        if (busy || closing) return;
+        if (view == 4) return;
+        const auto term = append ? pages[view].term : Text(search);
+        if (view < 3 && term.empty()) { SetFocus(search); return; }
+        if (append && pages[view].next.empty()) return;
+        SaveView();
+        Job job{ view == 3 ? Action::Library : Action::Search };
+        job.term = term;
+        job.view = view;
+        job.append = append;
+        const char* types[] = { "songs", "albums", "playlists", "playlists" };
+        job.params = { { "type", types[view] }, { "next", append ? pages[view].next : "" } };
+        Submit(std::move(job), view == 3 ? L"正在载入我的歌单…" : append ? L"正在载入更多结果…" : L"正在搜索…");
+    }
+    std::vector<Song> ParseItems(const json& data) {
         std::vector<Song> songs;
         for (const auto& item : data) {
-            songs.push_back({ item.at("id").get<std::string>(), Wide(item.value("title", "")),
-                Wide(item.value("artist", "")), item.value("durationMs", 0LL) });
+            songs.push_back({ item.value("id", ""), Wide(item.value("title", "")),
+                Wide(item.value("artist", "")), item.value("durationMs", 0LL), item.value("kind", "song"),
+                item.value("playable", false), Wide(item.value("unavailableReason", "")) });
         }
-        results = std::move(songs);
-        selectedIndex = -1;
+        return songs;
+    }
+    void DisplayBrowse(Result& result) {
+        auto songs = ParseItems(result.action == Action::Collection ? result.data : result.data.at("items"));
+        auto& page = result.action == Action::Collection ? collections[result.view] : pages[result.view];
+        if (result.append) {
+            // Search pagination can repeat an item at a moving page boundary.
+            for (auto& song : songs) {
+                if (song.id.empty() || std::none_of(page.items.begin(), page.items.end(), [&](const auto& old) { return old.id == song.id && old.kind == song.kind; }))
+                    page.items.push_back(std::move(song));
+            }
+        }
+        else { page.items = std::move(songs); page.selected = -1; }
+        page.loaded = true;
+        page.term = result.term;
+        page.title = result.title;
+        page.next = result.action == Action::Collection ? "" : result.data.value("next", "");
+        collectionOpen[result.view] = result.action == Action::Collection;
+        if (view != result.view) return;
+        ConfigureView();
         RenderSongs();
-        SetStatus(results.empty() ? L"没有找到歌曲，请换个关键词。" : L"找到 " + std::to_wstring(results.size()) + L" 首歌曲，双击播放。");
+        Layout();
+        SetStatus(page.items.empty() ? (view == 3 && !IsCollection() ? L"资料库中没有歌单。可在 Apple Music 中创建或添加歌单后刷新。" :
+            IsCollection() ? L"此专辑或歌单中没有曲目。" : L"没有找到结果，请换个关键词。") :
+            IsCollection() ? L"已载入全部曲目。不可用歌曲会在整单播放时跳过。" : L"双击歌曲播放，或双击专辑、歌单查看曲目。");
+        if (IsCollection() && !page.items.empty() && std::none_of(page.items.begin(), page.items.end(), [this](const auto& song) { return CanPlay(song); }))
+            SetStatus(L"此列表没有可播放的歌曲，原播放队列保持不变。");
     }
     void RenderSongs() {
         if (!list) return;
+        const auto& items = Items();
         SendMessageW(list, WM_SETREDRAW, FALSE, 0);
         ListView_DeleteAllItems(list);
-        for (int index = 0; index < static_cast<int>(results.size()); ++index) {
+        for (int index = 0; index < static_cast<int>(items.size()); ++index) {
+            const auto& song = items[index];
+            std::wstring title = (view == 4 && index == currentIndex ? L"▶ " : L"") + song.title;
             LVITEMW item{};
             item.mask = LVIF_TEXT;
             item.iItem = index;
-            item.pszText = results[index].title.data();
+            item.pszText = title.data();
             ListView_InsertItem(list, &item);
-            ListView_SetItemText(list, index, 1, results[index].artist.data());
-            auto length = Clock(results[index].duration);
+            ListView_SetItemText(list, index, 1, const_cast<wchar_t*>(song.artist.c_str()));
+            auto length = song.kind != "song" ? L"查看曲目" : CanPlay(song) ? Clock(song.duration) : L"不可播放";
             ListView_SetItemText(list, index, 2, length.data());
+        }
+        const int selected = Selection();
+        if (selected >= 0 && selected < static_cast<int>(items.size())) {
+            ListView_SetItemState(list, selected, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+            ListView_EnsureVisible(list, selected, FALSE);
         }
         SendMessageW(list, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(list, nullptr, TRUE);
+        UpdateViewTitle();
     }
     void PlayAt(int index, bool newQueue = false) {
         if (busy || closing) return;
-        const auto& songs = newQueue ? results : queue;
+        const auto& songs = newQueue ? Items() : queue;
         if (index < 0 || index >= static_cast<int>(songs.size())) return;
-        if (newQueue) pendingQueue = results;
+        if (!CanPlay(songs[index])) { SetStatus(songs[index].unavailableReason.empty() ? L"此曲目暂不可播放。" : songs[index].unavailableReason); return; }
+        int target = index, skipped = 0;
+        if (newQueue) {
+            pendingQueue.clear();
+            for (int i = 0; i < static_cast<int>(songs.size()); ++i) {
+                if (CanPlay(songs[i])) { if (i == index) target = static_cast<int>(pendingQueue.size()); pendingQueue.push_back(songs[i]); }
+                else ++skipped;
+            }
+        }
         Job job{ Action::Play };
-        job.songIndex = index;
+        job.songIndex = target;
         job.replaceQueue = newQueue;
+        job.skipped = skipped;
         job.params = { { "trackId", songs[index].id }, { "position", 0 }, { "quality", "aac" } };
         Submit(std::move(job), L"正在载入歌曲…");
     }
     void PlaySelected() {
+        if (busy || closing || !list) return;
         const int index = ListView_GetNextItem(list, -1, LVNI_SELECTED);
-        if (index >= 0) PlayAt(index, true);
-        else SetStatus(L"请先选择列表中的歌曲。");
+        if (index < 0 || index >= static_cast<int>(Items().size())) { SetStatus(L"请先选择列表中的项目。"); return; }
+        const auto& song = Items()[index];
+        if (song.kind == "song") PlayAt(index, view != 4);
+        else {
+            SaveView();
+            Job job{ Action::Collection };
+            job.view = view;
+            job.title = song.title;
+            job.params = { { "kind", song.kind }, { "id", song.id } };
+            Submit(std::move(job), L"正在载入全部曲目…");
+        }
+    }
+    void PlayEverything() {
+        if (busy || closing) return;
+        const auto& items = Items();
+        for (int i = 0; i < static_cast<int>(items.size()); ++i) if (CanPlay(items[i])) { PlayAt(i, view != 4); return; }
+        SetStatus(L"此列表没有可播放的歌曲，原播放队列保持不变。");
+    }
+    void AddSelected() {
+        if (busy || closing || view == 4 || !list) return;
+        const int index = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (index < 0 || index >= static_cast<int>(Items().size()) || !CanPlay(Items()[index])) return;
+        queue.push_back(Items()[index]);
+        SetStatus(L"已加入播放队列。");
+        EnableControls();
+    }
+    void RemoveSelected() {
+        if (busy || closing || view != 4 || !list) return;
+        const int index = ListView_GetNextItem(list, -1, LVNI_SELECTED);
+        if (index < 0 || index == currentIndex || index >= static_cast<int>(queue.size())) return;
+        queue.erase(queue.begin() + index);
+        if (index < currentIndex) --currentIndex;
+        queueSelection = std::min(index, static_cast<int>(queue.size()) - 1);
+        RenderSongs(); EnableControls();
+        SetStatus(L"已从本机队列移除，不影响 Apple Music 歌单。");
+    }
+    void ClearUpcoming() {
+        if (busy || closing || view != 4) return;
+        queue.resize(currentIndex >= 0 ? static_cast<size_t>(currentIndex + 1) : 0);
+        queueSelection = currentIndex;
+        RenderSongs(); EnableControls();
+        SetStatus(L"已清空待播歌曲，当前播放不受影响。");
     }
     void TogglePlayback() {
         if (playbackStatus == "playing" || playbackStatus == "buffering" || playbackStatus == "paused") {
@@ -507,6 +702,7 @@ private:
     }
     void DisplayState(const json& state) {
         if (!state.is_object()) return;
+        const auto previousStatus = playbackStatus;
         playbackStatus = state.value("status", "idle");
         position = std::max(0LL, state.value("position", 0LL));
         duration = std::max(0LL, state.value("duration", 0LL));
@@ -514,6 +710,7 @@ private:
         UpdateTimer();
         UpdateTray();
         RenderState();
+        if (playbackStatus == previousStatus) return;
         if (playbackStatus == "error") SetStatus(L"播放失败，请检查账户订阅、网络和曲目地区。可重新选择歌曲。 ");
         else if (playbackStatus == "buffering") SetStatus(L"正在缓冲…");
         else if (playbackStatus == "playing") SetStatus(L"正在播放");
@@ -550,9 +747,12 @@ private:
                 if (result.action == Action::Play) {
                     if (result.replaceQueue) queue = std::move(pendingQueue);
                     currentIndex = result.songIndex;
+                    if (view == 4) { SaveView(); RenderSongs(); }
                 }
                 DisplayState(result.state);
-                if (result.action == Action::Search) DisplaySongs(result.data);
+                if (result.action == Action::Search || result.action == Action::Library || result.action == Action::Collection) DisplayBrowse(result);
+                else if (result.action == Action::Play && result.skipped > 0)
+                    SetStatus(L"已开始播放，跳过 " + std::to_wstring(result.skipped) + L" 首不可用歌曲。");
                 else if (result.action == Action::Initialize && playbackStatus == "idle") {
                     const bool helperPresent = result.data.value("helperPresent", false);
                     const bool sessionPresent = result.data.value("sessionPresent", false);
@@ -655,6 +855,16 @@ private:
         if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, SearchProcedure, 1);
         return DefSubclassProc(hwnd, message, wparam, lparam);
     }
+    static LRESULT CALLBACK ListProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
+        UINT_PTR, DWORD_PTR reference) {
+        if (message == WM_GETDLGCODE && wparam == VK_RETURN) return DLGC_WANTMESSAGE;
+        if (message == WM_KEYDOWN && wparam == VK_RETURN) {
+            reinterpret_cast<PlayerWindow*>(reference)->PlaySelected();
+            return 0;
+        }
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(hwnd, ListProcedure, 2);
+        return DefSubclassProc(hwnd, message, wparam, lparam);
+    }
     static LRESULT CALLBACK WindowProcedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
         auto* self = reinterpret_cast<PlayerWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
         if (message == WM_NCCREATE) {
@@ -675,7 +885,7 @@ private:
             else if (!self->background) self->Layout();
             return 0;
         case WM_GETMINMAXINFO:
-            reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize = { self->Scale(620), self->Scale(430) };
+            reinterpret_cast<MINMAXINFO*>(lparam)->ptMinTrackSize = { self->Scale(700), self->Scale(500) };
             return 0;
         case WM_DPICHANGED: {
             self->dpi = HIWORD(wparam);
@@ -686,9 +896,17 @@ private:
             return 0;
         }
         case WM_COMMAND:
+            if (LOWORD(wparam) == ViewSelector && HIWORD(wparam) == CBN_SELCHANGE)
+                self->ChangeView(static_cast<int>(SendMessageW(self->viewSelector, CB_GETCURSEL, 0, 0)));
             if (LOWORD(wparam) == SearchText && HIWORD(wparam) == EN_CHANGE) self->EnableControls();
             if (HIWORD(wparam) == BN_CLICKED) switch (LOWORD(wparam)) {
             case SearchButton: self->SearchSongs(); break;
+            case BackButton: self->Back(); break;
+            case PlayAllButton: self->PlayEverything(); break;
+            case MoreButton: self->SearchSongs(true); break;
+            case AddQueueButton: self->AddSelected(); break;
+            case RemoveQueueButton: self->RemoveSelected(); break;
+            case ClearQueueButton: self->ClearUpcoming(); break;
             case PreviousButton: self->PlayAt(self->currentIndex - 1); break;
             case PlayButton: self->TogglePlayback(); break;
             case NextButton: self->PlayAt(self->currentIndex + 1); break;
@@ -701,6 +919,16 @@ private:
             if (notification->idFrom == SongList) {
                 if (notification->code == NM_DBLCLK) self->PlaySelected();
                 if (notification->code == LVN_KEYDOWN && reinterpret_cast<NMLVKEYDOWN*>(lparam)->wVKey == VK_RETURN) self->PlaySelected();
+                if (notification->code == LVN_ITEMCHANGED) self->EnableControls();
+                if (notification->code == LVN_GETEMPTYMARKUP) {
+                    auto* markup = reinterpret_cast<NMLVEMPTYMARKUP*>(lparam);
+                    markup->dwFlags = EMF_CENTERED;
+                    const auto* prompt = self->view == 4 ? L"队列为空。双击歌曲播放，或将所选歌曲加入队列。" :
+                        self->IsCollection() ? L"此专辑或歌单中没有曲目。" : self->view == 3 ? L"暂无歌单。点击刷新载入我的歌单。" :
+                        L"输入关键词，按 Enter 或点击搜索。";
+                    wcsncpy_s(markup->szMarkup, prompt, _TRUNCATE);
+                    return TRUE;
+                }
             }
             return 0;
         }

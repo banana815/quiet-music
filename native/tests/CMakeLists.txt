@@ -4,11 +4,12 @@ set(NATIVE_TEST_OUTPUT "${CMAKE_CURRENT_SOURCE_DIR}/../../artifacts/native-tests
 # perform SDK setup, authenticate, open network connections, or read session data.
 add_executable(QuietMusicFakeCore fake_core.cpp)
 add_executable(QuietMusicBackendTests backend_tests.cpp ../QuietMusic/backend.cpp)
+add_executable(QuietMusicCatalogTests catalog_tests.cpp)
 add_executable(QuietMusicUiLifecycleTests ui_lifecycle.cpp ../QuietMusic/app.manifest)
 # This target requires an explicit build and an explicit runtime opt-in. It must
 # never be added to CTest or made a dependency of any default/CI build target.
 add_executable(QuietMusicLiveSmoke EXCLUDE_FROM_ALL live_smoke.cpp ../QuietMusic/backend.cpp)
-foreach(target IN ITEMS QuietMusicFakeCore QuietMusicBackendTests QuietMusicLiveSmoke QuietMusicUiLifecycleTests)
+foreach(target IN ITEMS QuietMusicFakeCore QuietMusicBackendTests QuietMusicCatalogTests QuietMusicLiveSmoke QuietMusicUiLifecycleTests)
   target_compile_features(${target} PRIVATE cxx_std_20)
   target_include_directories(${target} PRIVATE ../QuietMusic ../third_party)
   target_compile_definitions(${target} PRIVATE
@@ -19,6 +20,13 @@ foreach(target IN ITEMS QuietMusicFakeCore QuietMusicBackendTests QuietMusicLive
   set_property(TARGET ${target} PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endforeach()
 target_link_libraries(QuietMusicBackendTests PRIVATE shell32 winhttp advapi32 ole32)
+set_target_properties(QuietMusicCatalogTests PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${NATIVE_TEST_OUTPUT}"
+  RUNTIME_OUTPUT_DIRECTORY_RELEASE "${NATIVE_TEST_OUTPUT}"
+  RUNTIME_OUTPUT_DIRECTORY_DEBUG "${NATIVE_TEST_OUTPUT}")
+add_test(NAME native.catalog.fixtures COMMAND QuietMusicCatalogTests)
+set_tests_properties(native.catalog.fixtures PROPERTIES
+  TIMEOUT 20 WORKING_DIRECTORY "${NATIVE_TEST_OUTPUT}")
 target_link_libraries(QuietMusicUiLifecycleTests PRIVATE comctl32 user32 gdi32 shell32)
 set_target_properties(QuietMusicUiLifecycleTests PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${NATIVE_TEST_OUTPUT}"

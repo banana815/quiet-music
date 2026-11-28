@@ -4,6 +4,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -53,6 +54,9 @@ struct Core {
     int availability = 0, searches = 0, plays = 0, shutdowns = 0;
     bool blockSearch = false, searchEntered = false, blockState = false, stateEntered = false;
     bool stopped = false;
+    bool blockCollection = false, collectionEntered = false;
+    int collections = 0;
+    std::string lastKind, lastCollection;
     std::string lastTrack;
 } core;
 }
@@ -102,6 +106,41 @@ nlohmann::json Backend::Search(const std::wstring& term) {
     return nlohmann::json::array({
         {{"id",first},{"title",std::string("Track ") + first},{"artist","Fixture"},{"durationMs",180000}},
         {{"id",second},{"title",std::string("Track ") + second},{"artist","Fixture"},{"durationMs",180000}}});
+}
+nlohmann::json Backend::SearchCatalog(const std::wstring& term, const std::string& type, const std::string& next) {
+    if(type == "songs") {
+        auto items = Search(term);
+        for(auto& item : items) { item["kind"] = "song"; item["playable"] = true; }
+        return {{"items",items},{"next",""}};
+    }
+    if(term == L"error") throw std::runtime_error("Fixture catalog request failed");
+    const bool album = type == "albums";
+    const auto id = album ? (next.empty() ? "a1" : "a2") : "p1";
+    return {{"items",nlohmann::json::array({{{"id",id},{"kind",album ? "album" : "playlist"},
+        {"title",album ? "Fixture Album" : "Fixture Playlist"},{"artist","Fixture"},{"playable",false}}})},
+        {"next",album && next.empty() ? "/next/albums" : ""}};
+}
+nlohmann::json Backend::LibraryPlaylists(const std::string& next) {
+    return {{"items",nlohmann::json::array({{{"id",next.empty() ? "l1" : "l2"},{"kind","library-playlist"},
+        {"title","My Fixture Playlist"},{"artist","Library"},{"playable",false}}})},
+        {"next",next.empty() ? "/next/library" : ""}};
+}
+nlohmann::json Backend::CollectionTracks(const std::string& kind, const std::string& id) {
+    std::unique_lock lock(fixture::core.mutex);
+    auto& core = fixture::core;
+    ++core.collections;
+    core.collectionEntered = true;
+    core.lastKind = kind; core.lastCollection = id;
+    core.wake.notify_all();
+    core.wake.wait(lock, [&] { return !core.blockCollection || core.stopped; });
+    if(core.stopped) throw std::runtime_error("Fake collection cancelled");
+    nlohmann::json unavailable{{"id",""},{"kind","song"},{"title","Unavailable"},
+        {"artist","Fixture"},{"playable",false},{"unavailableReason","Fixture unavailable song"}};
+    if(id == "a2") return nlohmann::json::array({unavailable});
+    auto track = [](const char* value) { return nlohmann::json{{"id",value},{"kind","song"},
+        {"title",std::string("Track ") + value},{"artist","Fixture"},{"durationMs",180000},{"playable",true}}; };
+    if(kind == "album") return nlohmann::json::array({track("31"),unavailable,track("32")});
+    return nlohmann::json::array({track(kind == "library-playlist" ? "51" : "41")});
 }
 nlohmann::json Backend::Call(const std::string& method, const nlohmann::json& params) {
     std::unique_lock lock(fixture::core.mutex);
@@ -197,6 +236,112 @@ struct WindowCleanup {
     }
 };
 
+void BrowseAndQueue(HWND window) {
+    auto count = [&] { return ListView_GetItemCount(GetDlgItem(window, SongList)); };
+    auto row = [&](int index) {
+        wchar_t text[160]{};
+        ListView_GetItemText(GetDlgItem(window, SongList), index, 0, text, 160);
+        return std::wstring(text);
+    };
+    auto select = [&](int index) {
+        ListView_SetItemState(GetDlgItem(window, SongList), -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_SetItemState(GetDlgItem(window, SongList), index, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    };
+    auto change = [&](int destination) {
+        SendMessageW(GetDlgItem(window, ViewSelector), CB_SETCURSEL, destination, 0);
+        SendMessageW(window, WM_COMMAND, MAKEWPARAM(ViewSelector, CBN_SELCHANGE), 0);
+    };
+    auto finish = [&](int before) {
+        Until([&] { return dispatchedResults > before && IsWindowEnabled(GetDlgItem(window, ViewSelector)); }, "Browse/play request did not finish");
+    };
+    auto click = [&](int id) { int before = dispatchedResults; Command(window,id); finish(before); };
+    auto activate = [&] {
+        int before = dispatchedResults;
+        const HWND list = GetDlgItem(window,SongList);
+        Check((SendMessageW(list,WM_GETDLGCODE,VK_RETURN,0) & DLGC_WANTMESSAGE)!=0, "List must retain Enter under dialog keyboard routing");
+        SendMessageW(list,WM_KEYDOWN,VK_RETURN,0);
+        finish(before);
+    };
+    StateResult(window,"paused");
+    change(1);
+    SetWindowTextW(GetDlgItem(window, SearchText), L"album search");
+    click(SearchButton);
+    Check(count() == 1 && IsWindowEnabled(GetDlgItem(window, MoreButton)), "Album search must expose its next page");
+    SetWindowTextW(GetDlgItem(window, SearchText), L"error");
+    click(MoreButton);
+    Check(count() == 2 && !IsWindowEnabled(GetDlgItem(window, MoreButton)), "Load more must append albums and stop at the final page");
+    click(SearchButton);
+    Check(count()==2 && HasText(window,L"Fixture catalog request failed"), "Failed search must preserve existing results and show the actual error");
+    select(0); activate();
+    Check(count() == 3 && row(1) == L"Unavailable", "Collection must retain unavailable songs in track order");
+    Check(ReadCore([](auto& core) { return core.lastKind; }) == "album", "Album must use collection API");
+    Check(HasText(window,L"Track 12 — Fixture"), "Browsing an album must not replace current playback");
+    select(1);
+    const int beforeUnavailable = ReadCore([](auto& core) { return core.plays; });
+    NMLVKEYDOWN key{}; key.hdr.idFrom=SongList; key.hdr.code=LVN_KEYDOWN; key.wVKey=VK_RETURN;
+    SendMessageW(window,WM_NOTIFY,SongList,reinterpret_cast<LPARAM>(&key));
+    Check(ReadCore([](auto& core) { return core.plays; }) == beforeUnavailable && HasText(window,L"Fixture unavailable song"),
+        "Unavailable selection must report a reason without touching playback");
+    click(PlayAllButton);
+    Check(ReadCore([](auto& core) { return core.lastTrack; }) == "31" && HasText(window,L"已开始播放，跳过 1 首不可用歌曲。"),
+        "Play all must filter unavailable songs and report the skip count");
+    change(4);
+    Check(count()==2 && row(0).find(L"Track 31") != std::wstring::npos && row(1)==L"Track 32", "Queue must contain playable album songs only");
+    select(1); activate();
+    Check(ReadCore([](auto& core) { return core.lastTrack; }) == "32", "Queue Enter must jump directly to selected song");
+    select(1); Command(window,RemoveQueueButton);
+    Check(count()==2, "Current song must not be removable");
+    select(0); Command(window,RemoveQueueButton);
+    Check(count()==1 && row(0).find(L"Track 32") != std::wstring::npos, "Removing a previous song must preserve current identity");
+    change(1);
+    Check(count()==3, "Returning to album view must preserve the open collection");
+    Command(window,BackButton);
+    Check(count()==2 && ListView_GetNextItem(GetDlgItem(window,SongList),-1,LVNI_SELECTED)==0, "Back must restore search page and selection");
+    select(1); activate();
+    const int plays = ReadCore([](auto& core) { return core.plays; });
+    Command(window,PlayAllButton);
+    Check(ReadCore([](auto& core) { return core.plays; })==plays && HasText(window,L"此列表没有可播放的歌曲，原播放队列保持不变。"),
+        "An unavailable collection must keep the old queue intact");
+    change(4); Check(count()==1 && row(0).find(L"Track 32") != std::wstring::npos, "Unplayable collection must not clear the queue");
+    change(0); select(0); Command(window,AddQueueButton);
+    change(4); Check(count()==2 && row(1)==L"Track 21", "Adding a browsed song must append without replacing current playback");
+    Command(window,ClearQueueButton);
+    Check(count()==1, "Clear upcoming must keep only current/previous entries");
+
+    change(2); SetWindowTextW(GetDlgItem(window,SearchText),L"playlist search"); click(SearchButton);
+    select(0); activate();
+    Check(ReadCore([](auto& core) { return core.lastKind; })=="playlist" && row(0)==L"Track 41", "Catalog playlists must open tracks");
+    select(0); activate();
+    Check(ReadCore([](auto& core) { return core.lastTrack; })=="41", "Selected playlist track must start the collection queue");
+    StateResult(window,"paused");
+    int before = dispatchedResults; change(3); finish(before);
+    Check(count()==1, "My playlists must load explicitly on navigation");
+    click(MoreButton); Check(count()==2, "My playlists pagination must append");
+    {
+        std::lock_guard lock(fixture::core.mutex);
+        fixture::core.blockCollection=true; fixture::core.collectionEntered=false;
+    }
+    select(0);
+    SendMessageW(window,WM_NOTIFY,SongList,reinterpret_cast<LPARAM>(&key));
+    Until([&] { return ReadCore([](auto& core) { return core.collectionEntered; }); }, "Library collection must reach worker");
+    SendMessageW(window,WM_CLOSE,0,0);
+    before=dispatchedResults;
+    {
+        std::lock_guard lock(fixture::core.mutex);
+        fixture::core.blockCollection=false; fixture::core.wake.notify_all();
+    }
+    Until([&] { return dispatchedResults>before; }, "Background collection completion was lost");
+    Check(Children(window)==0, "Collection response in background must not recreate controls");
+    SendMessageW(window,RestoreMessage,0,0);
+    Check(SendMessageW(GetDlgItem(window,ViewSelector),CB_GETCURSEL,0,0)==3 && count()==1 && row(0)==L"Track 51",
+        "Restore must reconstruct library collection view and data");
+    select(0); SendMessageW(window,WM_CLOSE,0,0); SendMessageW(window,RestoreMessage,0,0);
+    Check(ListView_GetNextItem(GetDlgItem(window,SongList),-1,LVNI_SELECTED)==0 && count()==1,
+        "Background restore must preserve collection selection");
+    Command(window,BackButton); Check(count()==2, "Library collection Back must retain all loaded playlist pages");
+    change(4); Check(count()==1 && row(0).find(L"Track 41")!=std::wstring::npos, "Library browsing must preserve the playlist playback queue");
+}
+
 void Exercise() {
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     Check(InitCommonControlsEx(&controls) != FALSE, "Initialize common controls");
@@ -283,6 +428,7 @@ void Exercise() {
     Check(SendMessageW(GetDlgItem(window, SeekSlider), TBM_GETPOS, 0, 0) == 333 &&
         SendMessageW(GetDlgItem(window, VolumeSlider), TBM_GETPOS, 0, 0) == 37, "Restore must render saved position and volume");
 
+    BrowseAndQueue(window);
     // Warm common-control caches once, then require no per-cycle GDI/USER growth.
     SendMessageW(window, WM_CLOSE, 0, 0);
     SendMessageW(window, RestoreMessage, 0, 0);

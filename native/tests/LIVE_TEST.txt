@@ -17,6 +17,14 @@ requires a current Apple Music subscription and regional availability.
 4. From the separate test directory, run this explicit opt-in command:
    .\QuietMusicLiveSmoke.exe --use-saved-account
 
+To verify catalog/library browsing without starting audio playback, use:
+   .\QuietMusicLiveSmoke.exe --use-saved-account --catalog-only
+This checks song, album and playlist search, advertised next pages, complete
+album/playlist tracks and the saved account's library playlists. Library names
+and identifiers are not printed; only category names and counts are logged.
+An empty library or a user playlist containing only unavailable/uploaded tracks
+is valid. The same exclusive-profile and explicit opt-in rules apply.
+
 The executable refuses a missing opt-in or any detected player/core/helper. It
 also holds the GUI's single-instance guard until shutdown. It never terminates
 pre-existing processes. Logged fields are limited to test phases, track IDs,

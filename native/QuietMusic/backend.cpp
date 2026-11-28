@@ -1,4 +1,5 @@
 #include "backend.h"
+#include "catalog_api.h"
 #include <winhttp.h>
 #include <shlobj.h>
 #include <sddl.h>
@@ -35,13 +36,13 @@ std::wstring Ascii(const std::string& value) {
         Fail("账户令牌格式无效，请重新连接账户。");
     return {value.begin(), value.end()};
 }
-std::wstring Encode(const std::wstring& text) {
+std::string Encode(const std::wstring& text) {
     const auto bytes = Utf8(text);
-    std::wstring result;
-    constexpr wchar_t hex[] = L"0123456789ABCDEF";
+    std::string result;
+    constexpr char hex[] = "0123456789ABCDEF";
     for(unsigned char c : bytes) {
         if((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') result += c;
-        else { result += L'%'; result += hex[c >> 4]; result += hex[c & 15]; }
+        else { result += '%'; result += hex[c >> 4]; result += hex[c & 15]; }
     }
     return result;
 }
@@ -217,7 +218,7 @@ void Backend::Start() {
     CloseHandle(info.hThread);
     try {
         auto hello = Call("hello");
-        if(hello.value("protocol", 0) != 1) Fail("播放核心协议不兼容。");
+        if(catalog_api::Field(hello, "protocol") != 1) Fail("播放核心协议不兼容。");
     } catch(...) {
         Shutdown();
         throw;
@@ -240,8 +241,9 @@ json Backend::Call(const std::string& method, const json& params) {
             buffered_.erase(0, end + 1);
             auto result = json::parse(line, nullptr, false);
             if(result.is_discarded() || !result.is_object()) Fail("播放核心返回了无效响应。");
-            if(result.value("id", 0LL) != id) continue;
-            if(!result.value("ok", false)) throw std::runtime_error(SafeError(result.value("error", json::object()).value("code", "unavailable")));
+            if(catalog_api::Field(result, "id") != id) continue;
+            if(!catalog_api::Field(result, "ok").is_boolean()) Fail("播放核心返回了无效响应。");
+            if(!result["ok"].get<bool>()) throw std::runtime_error(SafeError(catalog_api::Text(catalog_api::Field(result,"error"),"code",64)));
             if(method == "auth" || method == "logout") storefront_.clear();
             return result.value("result", json());
         }
@@ -262,6 +264,11 @@ json Backend::Call(const std::string& method, const json& params) {
 }
 std::string Backend::GetApi(const std::wstring& path, const json& tokens) {
     if(stopped_) Fail("播放器已关闭。");
+    if(std::any_of(path.begin(), path.end(), [](wchar_t c){return c > 127;})) catalog_api::Invalid();
+    catalog_api::ValidateApiPath(Utf8(path));
+    const auto developer = catalog_api::Text(tokens, "developerToken", 65536);
+    const auto user = catalog_api::Text(tokens, "mediaUserToken", 65536);
+    if(developer.empty() || user.empty()) Fail("账户授权无效，请重新连接账户。");
     // Authenticated traffic goes only to Apple's API, with no redirects or URL logging.
     Http session{WinHttpOpen(L"QuietMusicNative/0.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
     if(!session.value) Fail("无法初始化搜索网络。");
@@ -274,9 +281,9 @@ std::string Backend::GetApi(const std::wstring& path, const json& tokens) {
     struct RequestCleanup { std::atomic<void*>& handle; ~RequestCleanup() { if(auto h = handle.exchange(nullptr)) WinHttpCloseHandle(h); } } cleanup{activeRequest_};
     if(stopped_) Fail("播放器已关闭。");
     DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
-    auto headers = L"Authorization: Bearer " + Ascii(tokens.at("developerToken").get<std::string>()) +
-        L"\r\nMusic-User-Token: " + Ascii(tokens.at("mediaUserToken").get<std::string>()) + L"\r\nOrigin: https://music.apple.com\r\nAccept: application/json\r\n";
+    if(!WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy))) Fail("无法保护 Apple Music 请求。");
+    auto headers = L"Authorization: Bearer " + Ascii(developer) +
+        L"\r\nMusic-User-Token: " + Ascii(user) + L"\r\nOrigin: https://music.apple.com\r\nAccept: application/json\r\n";
     if(!WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
        !WinHttpReceiveResponse(request, nullptr)) Fail("Apple Music 搜索网络不可用，请检查连接。");
     DWORD status = 0, size = sizeof(status);
@@ -294,24 +301,46 @@ std::string Backend::GetApi(const std::wstring& path, const json& tokens) {
     }
     Fail("播放器已关闭。");
 }
-json Backend::Search(const std::wstring& term) {
+void Backend::LoadStorefront(const json& tokens) {
+    if(!storefront_.empty()) return;
+    const auto response = catalog_api::Parse(GetApi(L"/v1/me/storefront", tokens));
+    const auto& rows = catalog_api::Rows(response);
+    if(rows.empty()) Fail("账户地区无效。");
+    const auto region = catalog_api::Text(rows[0], "id", 2);
+    if(!catalog_api::Storefront(region)) Fail("账户地区无效。");
+    storefront_ = region;
+}
+json Backend::SearchCatalog(const std::wstring& term, const std::string& type, const std::string& next) {
     if(term.empty() || term.size() > 200) Fail("请输入 1 至 200 字的搜索内容。");
-    auto tokens = Call("session");
-    if(storefront_.empty()) {
-        auto sf = json::parse(GetApi(L"/v1/me/storefront", tokens));
-        auto region = sf.at("data").at(0).at("id").get<std::string>();
-        if(region.size() != 2 || !std::all_of(region.begin(), region.end(), [](char c){return c >= 'a' && c <= 'z';})) Fail("账户地区无效。");
-        storefront_ = region;
-    }
-    auto result = json::parse(GetApi(L"/v1/catalog/" + Ascii(storefront_) + L"/search?types=songs&limit=25&term=" + Encode(term), tokens));
+    if(type != "songs" && type != "albums" && type != "playlists") Fail("不支持的搜索类型。");
+    if(!next.empty()) catalog_api::ValidateApiPath(next);
+    const auto tokens = Call("session");
+    LoadStorefront(tokens);
+    const auto route = "/v1/catalog/" + storefront_ + "/search";
+    const auto encoded = Encode(term);
+    const auto path = next.empty() ? route + "?types=" + type + "&limit=25&term=" + encoded : catalog_api::ValidateNext(next, route);
+    return catalog_api::Page(catalog_api::Parse(GetApi(Ascii(path), tokens)), type, route, true);
+}
+json Backend::LibraryPlaylists(const std::string& next) {
+    const std::string route = "/v1/me/library/playlists";
+    const auto path = next.empty() ? route + "?limit=100" : catalog_api::ValidateNext(next, route);
+    const auto tokens = Call("session");
+    return catalog_api::Page(catalog_api::Parse(GetApi(Ascii(path), tokens)), "library-playlists", route, false);
+}
+json Backend::CollectionTracks(const std::string& kind, const std::string& id) {
+    // Validate the UI selection before starting a core or reading an account.
+    (void)catalog_api::TrackPath(kind, id, "us");
+    const auto tokens = Call("session");
+    if(kind != "library-playlist") LoadStorefront(tokens);
+    const auto initial = catalog_api::TrackPath(kind, id, storefront_);
+    return catalog_api::AllTracks(initial, [&](const std::string& path) {
+        return catalog_api::Parse(GetApi(Ascii(path), tokens));
+    });
+}
+json Backend::Search(const std::wstring& term) {
     json songs = json::array();
-    const auto groups = result.value("results", json::object());
-    const auto rows = groups.value("songs", json::object()).value("data", json::array());
-    for(const auto& row : rows) {
-        auto id = row.value("id", "");
-        if(row.value("type", "") != "songs" || id.empty() || id.size() > 24 || !std::all_of(id.begin(),id.end(),[](char c){return c>='0'&&c<='9';})) continue;
-        const auto& attr = row.at("attributes");
-        songs.push_back({{"id",id},{"title",attr.value("name", "")},{"artist",attr.value("artistName", "")},{"durationMs",attr.value("durationInMillis",0LL)}});
-    }
+    const auto page = SearchCatalog(term, "songs");
+    for(const auto& row : page["items"])
+        if(row["playable"].get<bool>()) songs.push_back(row);
     return songs;
 }

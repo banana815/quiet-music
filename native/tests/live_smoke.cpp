@@ -53,12 +53,52 @@ json AwaitPlaying(Backend& core, long long minimumPosition) {
     } while(GetTickCount64() < deadline);
     throw std::runtime_error("Playback did not start or advance within 90 seconds");
 }
+void CatalogRegression(Backend& core) {
+    for(const auto type : {"songs", "albums", "playlists"}) {
+        const auto page = core.SearchCatalog(type == std::string("playlists") ? L"Chill" : L"Coldplay", type);
+        Check(page.at("items").is_array() && !page.at("items").empty(), "Catalog category returned no results");
+        Log("catalog_category", {{"kind",type},{"count",page.at("items").size()},{"hasMore",!page.value("next", "").empty()}});
+        if(!page.value("next", "").empty()) {
+            const auto next = core.SearchCatalog(type == std::string("playlists") ? L"Chill" : L"Coldplay", type, page.at("next"));
+            Check(next.at("items").is_array() && !next.at("items").empty(), "Catalog next page was empty");
+            Check(next.at("items").at(0).at("id") != page.at("items").at(0).at("id"), "Catalog next page repeated its first item");
+            Log("catalog_next_page", {{"kind",type},{"count",next.at("items").size()}});
+        }
+        if(type != std::string("songs")) {
+            const auto& first = page.at("items").at(0);
+            const auto tracks = core.CollectionTracks(first.at("kind"), first.at("id"));
+            Check(tracks.is_array() && !tracks.empty(), "Collection returned no tracks");
+            size_t playable = 0;
+            for(const auto& track : tracks) if(track.value("playable", false)) ++playable;
+            Check(playable > 0, "Collection had no playable tracks");
+            Log("collection_tracks", {{"kind",first.at("kind")},{"count",tracks.size()},{"playable",playable}});
+        }
+    }
+    const auto library = core.LibraryPlaylists();
+    Check(library.at("items").is_array(), "Library playlists were not an array");
+    Log("library_playlists", {{"count",library.at("items").size()},{"hasMore",!library.value("next", "").empty()}});
+    if(!library.value("next", "").empty()) {
+        const auto next = core.LibraryPlaylists(library.at("next"));
+        Check(next.at("items").is_array() && !next.at("items").empty(), "Library next page was empty");
+        Log("library_next_page", {{"count",next.at("items").size()}});
+    }
+    if(!library.at("items").empty()) {
+        const auto& first = library.at("items").at(0);
+        const auto tracks = core.CollectionTracks(first.at("kind"), first.at("id"));
+        Check(tracks.is_array(), "Library playlist tracks were not an array");
+        size_t playable = 0;
+        for(const auto& track : tracks) if(track.value("playable", false)) ++playable;
+        // Empty or uploaded-only user playlists are valid and need not be playable.
+        Log("library_playlist_tracks", {{"count",tracks.size()},{"playable",playable}});
+    }
+}
 }
 
 int main(int argc, char** argv) {
     SetConsoleOutputCP(CP_UTF8);
-    if(argc != 2 || std::string(argv[1]) != "--use-saved-account") {
-        std::cerr << "Manual test only. Close the player, then explicitly pass --use-saved-account.\n";
+    const bool catalogOnly = argc == 3 && std::string(argv[2]) == "--catalog-only";
+    if((argc != 2 && !catalogOnly) || std::string(argv[1]) != "--use-saved-account") {
+        std::cerr << "Manual test only. Close the player, then explicitly pass --use-saved-account [--catalog-only].\n";
         return 2;
     }
     try {
@@ -73,6 +113,12 @@ int main(int argc, char** argv) {
         const auto doctor = core.Call("doctor");
         Check(doctor.value("helperPresent", false) && doctor.value("sessionPresent", false),
             "An already prepared runtime and saved subscribed account are required; no automatic setup or sign-in");
+        if(catalogOnly) {
+            CatalogRegression(core);
+            core.Shutdown();
+            Log("catalog_passed", {{"audioPlayback",false},{"credentialsLogged",false}});
+            return 0;
+        }
         const auto songs = core.Search(L"Coldplay Yellow");
         Check(!songs.empty(), "Catalog returned no songs");
         Check(songs[0].value("durationMs", 0LL) > 120000, "Choose a full song over two minutes");
