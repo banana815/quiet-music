@@ -1,54 +1,40 @@
-# QuietMusic
+# QuietMusic Native
 
-面向 Windows 的极简 Apple Music 播放器。使用系统 Microsoft Edge 的独立应用窗口打开 Apple Music 官方网页，保留搜索和音乐播放控制，隐藏封面及 MV 入口。不捆绑浏览器，不需要 Apple 开发者密钥。
+Windows 原生 Apple Music 极简播放器：搜索完整曲库、播放/暂停、切歌、进度和音量。C++/Win32 界面，不使用 WebView2、Electron、Edge 或后台 iTunes；不加载封面、MV 和歌词。
 
 ## 使用
 
-1. 从仓库的 Releases 下载 `QuietMusic-win-x64.zip`，解压后运行 `QuietMusic.exe`。
-2. 在应用内的 Apple 官方登录页面登录自己的 Apple 账户。
-3. 搜索歌曲并播放。完整曲目需要有效的 Apple Music 订阅；未订阅时由 Apple 提供试听。
+1. 从 [Releases](https://github.com/banana815/quiet-music/releases) 下载原生实验版 QuietMusic-native-experimental-win-x64.zip。
+2. 解压，运行 QuietMusicNative.exe，保留 backend 子目录。
+3. 首次点击“准备播放核心”，再点击“连接账户”，自行在本地账户窗口完成登录。
+4. 输入歌曲或歌手，按 Enter 搜索；双击结果播放。
 
-需要 Windows 10/11、已安装的 Microsoft Edge 和可访问 Apple Music 的网络。发布包包含 .NET 运行时，无需另行安装 .NET。首次登录及地区确认需要用户自己完成。
+需要 Windows 10/11 x64、有效 Apple Music 订阅及可访问 Apple 服务的网络。搜索覆盖账户地区的完整目录，每次显示最多 25 条结果。固定使用 AAC，不降级到试听。退出窗口会结束本程序的播放进程树。
 
-登录状态保存在 `%LOCALAPPDATA%\QuietMusic\EdgeProfile`，与日常使用的 Edge 配置分开。应用不复制浏览器 Cookie，不读取或保存 Apple 密码，也不上传账户资料到自己的服务器。退出应用窗口后结束该窗口的播放。
+## 实现与验证
 
-## 范围与限制
+Apple 没有提供 Windows 原生 MusicKit SDK。本项目使用固定版本的 [apple-music-native-core](https://github.com/InkCitrus/apple-music-native-core/tree/f732912783bce13e49a4521af73cbe18356972ff)，经兼容层调用 Apple Android 原生运行库。这是非官方实验集成，服务变化可能影响可用性。
 
-- 本应用是官方网页的精简外壳，音频、账户授权和版权保护均由 Apple Music 与 Edge 处理。
-- 保留官方歌曲搜索、播放/暂停、切歌及音量控制；不提供 MV、封面展示或离线下载。
-- 不承诺无损或空间音频，播放质量和曲目可用性以官方网页及账户所在地区为准。
-- 页面精简规则依赖 Apple 的网页结构，官方改版后可能需要更新应用。
-- 自动化检查不能代替订阅账户实测。完整曲目的登录与受保护音频播放需要使用自己的有效订阅验证。
+登录窗口由第三方核心提供，并非 Apple 托管的登录网页；运行库由第三方镜像单独下载。源码和发行包不含 Apple 专有运行库、账户数据或媒体。请阅读 [完整说明](native/README.txt) 中的来源、账户存储和许可限制。账户令牌保存在受当前 Windows 用户权限保护的本地目录，不是 DPAPI 加密文件。
 
-已在 Windows 本机验证搜索、官方 30 秒试听（播放进度前进）、暂停、封面/MV 隐藏和 Widevine 可用性，8 项自动化检查通过。尚未使用订阅账户验证完整曲目。
+已使用本地订阅账户验证目录搜索、完整曲目播放、跳转超过 30 秒、暂停和恢复。协议与进程生命周期测试 8 项通过。验证范围和资源测量见 [验证记录](native/VALIDATION.txt)。这不代表所有歌曲、地区和音频设备均已测试。
 
-若出现地区提示，选择与 Apple Music 订阅相同的地区；登录按钮由官方页面提供，首次载入可能需要稍等片刻。
+资源统计需要包含界面、amcore 和 native-helper，不能只看小于 400 KB 的界面可执行文件。播放/缓冲时每秒更新一次进度，空闲/暂停停止轮询；不预取下一曲。
 
-## 从源码运行
+## 构建
 
-安装 .NET 10 SDK，在仓库根目录运行：
+安装 PowerShell 7、Visual Studio C++ 桌面开发工具和 CMake，在仓库根目录执行：
 
-```powershell
-dotnet run --project src/QuietMusic/QuietMusic.csproj
-```
+    pwsh -File scripts/build-native.ps1 -RunTests
+    pwsh -File scripts/fetch-native-core.ps1
+    pwsh -File scripts/package-native.ps1 -CoreBundlePath artifacts/native-core-extracted/apple-music-native-core
 
-构建及运行检查：
+下载脚本需要已登录 GitHub CLI，固定上游 CI 包的提交和 SHA-256；CI 包过期时需按固定提交自行构建。构建和测试不需要账户，下载/打包脚本不会登录账户或启动播放。
 
-```powershell
-dotnet build src/QuietMusic/QuietMusic.csproj --configuration Release
-dotnet run --project tests/QuietMusic.Tests --configuration Release
-```
+GitHub Actions 的 native-frontend-only-win-x64 只含界面，完整便携包在 Releases。核心开源依赖的许可证及对应源码随包保留。
 
-安装 Node.js 24 后，可对正在运行的应用执行 `node tests/browser-smoke.mjs` 做网页集成检查；`--play` 会搜索 Coldplay 并播放第一首结果，`--pause` 暂停，`--close` 关闭应用的专用 Edge 窗口。检查不读取登录凭据，也不替代订阅歌曲验证。
+## 旧版
 
-打包便携版：
-
-```powershell
-pwsh -File scripts/publish.ps1
-```
-
-输出为 `artifacts/QuietMusic-win-x64/QuietMusic.exe`、ZIP 包及 SHA-256 校验文件。也可传入 `-Runtime win-arm64` 构建 ARM64 版本；须在对应设备验证。
-
-GitHub Actions 会在推送和拉取请求时构建、检查并上传 Windows 包。推送 `v*` 标签后会创建包含便携包的 Release。源码和发布包不含浏览器配置、账户数据或密钥。
+v0.1.0 是已被此原生版替代的 Edge 实验方案，历史源码仍位于 src/、tests/；它不满足无浏览器要求，请下载原生版。旧版自动发行仅接受 legacy-v* 标签。
 
 本项目与 Apple Inc. 无隶属关系。Apple Music 为 Apple Inc. 的商标。

@@ -1,0 +1,28 @@
+Manual Apple Music subscription regression (Windows x64)
+
+This test uses the existing QuietMusicNative account and runtime in LocalAppData.
+It does not run setup or sign-in. Playback is muted. The test searches the full
+catalog, plays AAC, seeks past 90 seconds, pauses, resumes, and stops. It normally
+takes about 40 seconds plus network startup time. Successful full-track playback
+requires a current Apple Music subscription and regional availability.
+
+1. Configure the native project as usual. Build this excluded target explicitly:
+   cmake --build artifacts/native-build --config Release --target QuietMusicLiveSmoke
+2. Copy an already verified complete native portable package to a separate test
+   directory. Copy artifacts/native-live/QuietMusicLiveSmoke.exe into that copy,
+   beside QuietMusicNative.exe and the backend directory. Keep the original
+   verified package unchanged. Do not copy account files into the package.
+3. Close every QuietMusicNative, amcore, and native-helper process. Do not start
+   another player while testing. The SDK's Windows file locks assume one process.
+4. From the separate test directory, run this explicit opt-in command:
+   .\QuietMusicLiveSmoke.exe --use-saved-account
+
+The executable refuses a missing opt-in or any detected player/core/helper. It
+also holds the GUI's single-instance guard until shutdown. It never terminates
+pre-existing processes. Logged fields are limited to test phases, track IDs,
+counts, duration, playback position/status and safe errors; no credentials or
+stream URLs are printed. Exit 0 means passed; 1 means failed; 2 means no opt-in.
+
+This target is EXCLUDE_FROM_ALL and is deliberately absent from CTest. Default
+builds and CI must only run the isolated fake-core backend tests. Never automate
+this test against a real account in CI.

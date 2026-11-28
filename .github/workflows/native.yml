@@ -1,0 +1,30 @@
+name: Native Windows checks
+on:
+  push:
+    branches: ['codex/native-player', 'main']
+    paths: ['native/**', 'scripts/*native*', '.github/workflows/native.yml']
+  pull_request:
+    paths: ['native/**', 'scripts/*native*', '.github/workflows/native.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build Win32 frontend and protocol tests
+        shell: pwsh
+        run: ./scripts/build-native.ps1 -RunTests
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: native-frontend-only-win-x64
+          path: |
+            artifacts/native/QuietMusicNative.exe
+            native/README.txt
+            native/third_party/LICENSE.json.MIT
+            LICENSE
+          if-no-files-found: error
