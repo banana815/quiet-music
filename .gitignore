@@ -1,0 +1,17 @@
+**/bin/
+**/obj/
+artifacts/
+.vs/
+.idea/
+*.user
+*.suo
+*.log
+*.pdb
+.DS_Store
+Thumbs.db
+# Browser data and credentials must never be committed.
+EdgeProfile/
+DevToolsActivePort
+.env
+.env.*
+!.env.example
